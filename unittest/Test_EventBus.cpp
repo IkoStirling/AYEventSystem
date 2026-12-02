@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -482,6 +483,41 @@ TEST_SUITE_END
 // -----------------------------------------------------------------------------
 TEST_SUITE(EventBus_Coalesce)
 
+TEST_CASE(ThrowingListenerRecoveryKeepsOnlyNewestResizeAtOriginalPosition) {
+    EventBus bus;
+    std::vector<int> delivered;
+    bus.subscribe<WindowResizeEvent>([&](const WindowResizeEvent& event) {
+        delivered.push_back(event.width);
+    });
+    bus.subscribe<HighEvent>([&](const HighEvent& event) {
+        if (event.x == -1) {
+            bus.post_coalesce(1, WindowResizeEvent{800, 600});
+            bus.post(HighEvent{2});
+            throw std::runtime_error("listener failure");
+        }
+        delivered.push_back(event.x);
+    });
+
+    bus.post(HighEvent{-1});
+    bus.post_coalesce(1, WindowResizeEvent{640, 480});
+    bus.post(HighEvent{1});
+    bool threw = false;
+    try {
+        bus.pump();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(bus.pendingCount() == 3);
+    CHECK(bus.totalCoalesced() == 1);
+
+    bus.post_coalesce(1, WindowResizeEvent{1024, 768});
+    bus.pump();
+    const std::vector<int> expected{1024, 1, 2};
+    CHECK(delivered == expected);
+    CHECK(bus.pendingCount() == 0);
+}
+
 // Singleton key=0: successive post_coalesce(0, ...) collapses into one
 // delivery with the latest payload (matches §4.2 "WindowResizeEvent" example).
 TEST_CASE(CoalesceSingletonKey) {
@@ -683,6 +719,25 @@ TEST_CASE(PostByAliasDeliversOnPump) {
     CHECK_TRUE(ok);
     bus.pump();
     CHECK_INT_EQ(got, 42);
+}
+
+TEST_CASE(AliasRejectsAPayloadOfAnotherEventType) {
+    EventBus bus;
+    int resized = 0;
+    int closed = 0;
+    bus.subscribeByAlias<WindowResizeEvent>("resize",
+        [&](const WindowResizeEvent&) { ++resized; });
+    bus.subscribeByAlias<WindowCloseEvent>("close",
+        [&](const WindowCloseEvent&) { ++closed; });
+
+    CHECK(bus.emitByAlias("resize", WindowResizeEvent{640, 480}));
+    CHECK_FALSE(bus.emitByAlias("resize", WindowCloseEvent{}));
+    CHECK_FALSE(bus.postByAlias("resize", WindowCloseEvent{}));
+    CHECK(bus.pendingCount() == 0);
+    CHECK(bus.postByAlias("close", WindowCloseEvent{}));
+    bus.pump();
+    CHECK(resized == 1);
+    CHECK(closed == 1);
 }
 
 TEST_CASE(EmitByAliasUnknownReturnsFalse) {

@@ -98,6 +98,12 @@ void EventBus::_flushPendingMutations() {
     }
     _pendingRemoves.clear();
 }
+bool EventBus::_sameCoalescingIdentity(const Packet& lhs, const Packet& rhs) {
+    return lhs.coalesce && rhs.coalesce && lhs.tid == rhs.tid && lhs.key == rhs.key
+        && lhs.metadata.channel == rhs.metadata.channel && lhs.metadata.scope == rhs.metadata.scope
+        && lhs.metadata.source == rhs.metadata.source;
+}
+
 void EventBus::_post(EventPriority priority,Packet packet) {
     size_t idx=static_cast<size_t>(priority);
     assert(idx<_queues.size() && "Invalid event priority");
@@ -105,8 +111,7 @@ void EventBus::_post(EventPriority priority,Packet packet) {
     std::lock_guard lk(_postMutex);
     auto& bucket=_queues[idx];
     if (packet.coalesce) for (auto& old:bucket) {
-        if (old.coalesce && old.tid==packet.tid && old.key==packet.key &&
-            old.metadata.channel==packet.metadata.channel && old.metadata.scope==packet.metadata.scope && old.metadata.source==packet.metadata.source) {
+        if (_sameCoalescingIdentity(old, packet)) {
             old=std::move(packet); _totalCoalesced.fetch_add(1,std::memory_order_relaxed); return;
         }
     }
@@ -127,11 +132,30 @@ void EventBus::pump() {
                 const auto& p=batch[i];
                 try { _emit({p.tid,p.metadata,p.payloadType,p.payload.get()}); }
                 catch (...) {
-                    // Failed delivery is not replayed; preserve all unstarted
-                    // events ahead of posts made by the failing callback.
+                    // Preserve the unstarted order and replace coalesced payloads
+                    // with newer posts made while this batch was being delivered.
                     std::lock_guard lk(_postMutex);
-                    auto& q=_queues[priority];
-                    q.insert(q.begin(),std::make_move_iterator(batch.begin()+i+1),std::make_move_iterator(batch.end()));
+                    auto& q = _queues[priority];
+                    const auto unstarted = batch.begin() + i + 1;
+                    size_t kept = 0;
+                    for (size_t newer = 0; newer < q.size(); ++newer) {
+                        auto& packet = q[newer];
+                        const auto older = packet.coalesce
+                            ? std::find_if(unstarted, batch.end(), [&packet](const Packet& candidate) {
+                                return _sameCoalescingIdentity(candidate, packet);
+                            })
+                            : batch.end();
+                        if (older != batch.end()) {
+                            *older = std::move(packet);
+                            _totalCoalesced.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            if (kept != newer) q[kept] = std::move(packet);
+                            ++kept;
+                        }
+                    }
+                    q.erase(q.begin() + kept, q.end());
+                    q.insert(q.begin(), std::make_move_iterator(unstarted),
+                             std::make_move_iterator(batch.end()));
                     uint64_t depth=0; for (const auto& pending:_queues) depth+=pending.size();
                     auto peak=_peakQueueDepth.load(std::memory_order_relaxed);
                     while (depth>peak && !_peakQueueDepth.compare_exchange_weak(peak,depth,std::memory_order_relaxed)) {}

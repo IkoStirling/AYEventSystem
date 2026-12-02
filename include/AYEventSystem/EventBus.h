@@ -67,7 +67,8 @@ public:
         _queue<TEvent>(std::move(event),std::move(metadata),key,true);
     }
     /// Drain priorities Critical to Low on the owner, including nested posts
-    /// (bounded to 1024 passes). Callback failure preserves unstarted packets.
+    /// (bounded to 1024 passes). On callback failure, preserve unstarted FIFO
+    /// positions and merge newer posts with matching coalescing identities.
     void pump();
     size_t listenerCount(EventTypeId tid) const;
     size_t observerCount() const;
@@ -89,14 +90,16 @@ public:
     ConnectionId subscribeByAlias(std::string_view alias, std::function<void(const TEvent&)> handler) {
         auto id=subscribe<TEvent>(std::move(handler)); registerAlias<TEvent>(alias); return id;
     }
+    /// Return false when the alias is unknown or registered for another event type.
     template<typename TEvent>
     bool emitByAlias(std::string_view alias, const TEvent& event) {
-        if (!aliasToTypeId(alias)) return false;
+        if (!_aliasMatches<TEvent>(alias)) return false;
         emit(event); return true;
     }
+    /// Apply the alias type check before adding a deferred event.
     template<typename TEvent>
     bool postByAlias(std::string_view alias, TEvent event) {
-        if (!aliasToTypeId(alias)) return false;
+        if (!_aliasMatches<TEvent>(alias)) return false;
         post(std::move(event)); return true;
     }
     void _unsubscribeRaw(ConnectionId id);
@@ -116,6 +119,12 @@ private:
         uint64_t key;
         bool coalesce;
     };
+    static bool _sameCoalescingIdentity(const Packet& lhs, const Packet& rhs);
+    template<typename TEvent>
+    bool _aliasMatches(std::string_view alias) {
+        const auto tid = aliasToTypeId(alias);
+        return tid != 0 && tid == _typeIdOf<TEvent>();
+    }
     template<typename TEvent>
     void _queue(TEvent event, EventMetadata metadata, uint64_t key, bool coalesce) {
         static_assert(std::is_trivially_copyable_v<TEvent>,"Queued events must be trivially_copyable; use emit for owning payloads.");

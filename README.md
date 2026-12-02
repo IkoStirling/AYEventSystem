@@ -36,12 +36,14 @@ notifications. Spec: [`design.md`](design.md). Host patterns:
 | `physics_collision` | `PhysicsCollisionEvent` | |
 | `scene_current_changed` / `scene_begin_play` / `scene_end_play` | Scene* | **subscribe-only**; Lua gets opaque lightuserdata |
 
+Typed `emitByAlias` and `postByAlias` return false for unknown aliases and mismatched event types.
+
 ## Thread rule
 
 - `post` — any thread; delivered on main at next `pump`
 - `emit` / `subscribe` / `pump` — main thread
 
-GameLoop already `pump`s the process bus each frame.
+GameLoop already `pump`s the process bus each frame. A failed callback leaves unstarted packets at the front of their priority queue. A newer coalesced post updates the retained packet at its original position.
 
 ## Subscription lifetime
 
